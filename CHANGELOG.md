@@ -25,6 +25,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 - Watchtower now removes old images after updating containers (WATCHTOWER_CLEANUP=true)
 - Watchtower schedule is configurable with WATCHTOWER_SCHEDULE instead of WATCHTOWER_POLL_INTERVAL
 - Host egress firewall is one atomic nftables table (`inet reg_egress`) instead of firewalld policies
+- Update egress ranges workflow uses the shared commit action instead of git-auto-commit-action
 ### Deprecated
 ### Removed
 ### Deployment Changes

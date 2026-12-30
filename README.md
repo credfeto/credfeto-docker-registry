@@ -2,6 +2,34 @@
 
 Docker Registry
 
+## Docker Hub cache
+
+The `cache` service is [zot](https://zotregistry.dev) acting as a pull-through
+cache for Docker Hub, published on port 8081 (`docker-cache.markridgwell.com`
+through Traefik). Hosts list it in Docker's `registry-mirrors`. Its config is
+`zot-config.json`:
+
+* **On-demand sync** from `https://registry-1.docker.io`: the first pull of an
+  image copies its manifest, blobs and OCI referrers (attestations, signatures)
+  into local storage, so `GET /v2/<repo>/referrers/<digest>` is answered from the
+  cache and clients never fall back to Docker Hub. Docker Hub is never polled.
+* **Docker media types**: `http.compat: ["docker2s2"]` lets it store the Docker
+  schema 2 manifests Docker Hub serves.
+* **Tag re-checks**: a cached tag is checked against Docker Hub at most once an
+  hour (`manifestCheckInterval`), and a check that takes longer than 10 seconds
+  (`manifestCheckTimeout`) serves the cached copy instead of failing the pull.
+* **Clean-up**: zot's own garbage collection and retention replace the old
+  `cache-gc` job. Images, tagged or not, that have not been pulled for 30 days
+  are removed, then their unreferenced blobs.
+* **Access**: anonymous read only; nothing can be pushed to it.
+
+zot runs as the image's nonroot user (uid 65532). `update` creates its storage
+directory, `/data/cache/zot`, owned by that user, and mounts it as the
+`zot-cache-data` volume. The previous `registry` cache data in `/data/cache`
+(the `docker` folder) is not reused: the first pull of each image after the
+switch is a cold fill from Docker Hub. Once the new cache is serving, the old
+data can be removed by hand with `sudo rm -rf /data/cache/docker`.
+
 ## Configuration
 
 Copy `.env.example` to `.env` and set the values for the host. Docker Compose
@@ -9,7 +37,6 @@ reads `.env` from the project directory.
 
 | Variable                    | Default        | Purpose                           |
 |-----------------------------|----------------|-----------------------------------|
-| `REGISTRY_HTTP_SECRET`      | none           | Secret used to sign registry data |
 | `WATCHTOWER_SCHEDULE`       | `0 18 * * * *` | When watchtower applies updates   |
 | `REGISTRY_FIREWALL_ENFORCE` | unset          | `true` enforces the host firewall |
 
@@ -28,11 +55,11 @@ Watchtower removes superseded images after each update (`WATCHTOWER_CLEANUP`).
 
 `update` runs `firewall/configure`, which locks the docker cache down for ingress and egress, the same way as the DNS, monitoring and key servers:
 
-| Filter                                 | Traffic                     | Allowed                                                                                                                                                                       |
-|----------------------------------------|-----------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `reg_ingress` (nftables)               | LAN -> published port       | the cache (tcp 8081) from the reverse proxies only, since every host reaches it as `docker-cache.markridgwell.com` through Traefik                                            |
-| `host_out` (nftables `reg_egress`)     | host -> anywhere            | DNS to the fleet's DNS servers, NTP to the router, HTTPS to the proxies, journald uploads to monitoring, GitHub, ghcr.io, Docker Hub, Cloudflare, chaotic-aur, pkgstats, the Arch WKD, ICMP |
-| `docker_fwd` (nftables `reg_egress`)   | containers -> outside world | DNS, HTTPS to the proxies, Docker Hub and Cloudflare (the cache's upstream and Watchtower), the Alpine CDN (`cache-gc` installs curl and jq when it starts)                    |
+| Filter                               | Traffic                     | Allowed                                                                                                                                                                                     |
+|--------------------------------------|-----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `reg_ingress` (nftables)             | LAN -> published port       | the cache (tcp 8081) from the reverse proxies only, since every host reaches it as `docker-cache.markridgwell.com` through Traefik                                                          |
+| `host_out` (nftables `reg_egress`)   | host -> anywhere            | DNS to the fleet's DNS servers, NTP to the router, HTTPS to the proxies, journald uploads to monitoring, GitHub, ghcr.io, Docker Hub, Cloudflare, chaotic-aur, pkgstats, the Arch WKD, ICMP |
+| `docker_fwd` (nftables `reg_egress`) | containers -> outside world | DNS, HTTPS to the proxies, Docker Hub and Cloudflare (the cache's upstream and Watchtower), the Alpine CDN (unused since `cache-gc` was removed)                                            |
 
 SSH to the host is left to the host's base configuration. The zone rules `update` adds for ports 8008, 8080 and 8081 do not filter the published container port (Docker translates it before firewalld's rules run); the host firewall does.
 

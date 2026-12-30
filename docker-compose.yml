@@ -12,44 +12,29 @@ services:
       WATCHTOWER_SCHEDULE: "${WATCHTOWER_SCHEDULE:-0 18 * * * *}"
 
   cache:
-    image: registry:latest
+    image: ghcr.io/project-zot/zot-linux-amd64:v2.1.24-nonroot
     container_name: cache
     restart: always
-    environment:
-      - REGISTRY_HTTP_SECRET=$REGISTRY_HTTP_SECRET
-      - OTEL_TRACES_EXPORTER=none
     ports:
       - "8081:5000/tcp"
     volumes:
-      - ./cache-config.yml:/etc/docker/registry/config.yml:ro
-      - ./cache-config.yml:/etc/distribution/config.yml:ro
-      - registry-cache-data:/var/lib/registry
+      - ./zot-config.json:/etc/zot/config.json:ro
+      - zot-cache-data:/var/lib/zot
     healthcheck:
-      test: >
-        wget --no-verbose --tries=1 --spider
-        http://localhost:5000/v2/ || exit 1
+      test:
+        - CMD
+        - /usr/local/bin/zot-linux-amd64
+        - healthcheck
+        - --url
+        - http://127.0.0.1:5000/v2/
       interval: 5s
       timeout: 4s
       retries: 5
-
-  cache-gc:
-    image: registry:latest
-    container_name: cache-gc
-    depends_on:
-      cache:
-        condition: service_healthy
-    volumes:
-      - ./cache-gc.sh:/usr/local/bin/cache-gc.sh:ro
-      - ./cache-config.yml:/etc/docker/registry/config.yml:ro
-      - ./cache-config.yml:/etc/distribution/config.yml:ro
-      - registry-cache-data:/var/lib/registry
-    entrypoint: ["/bin/sh", "/usr/local/bin/cache-gc.sh"]
-    restart: always
 
 volumes:
   registry-data:
     name: registry-data
     external: true
-  registry-cache-data:
-    name: registry-cache-data
+  zot-cache-data:
+    name: zot-cache-data
     external: true

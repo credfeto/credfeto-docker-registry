@@ -28,6 +28,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 - Host egress firewall is one atomic nftables table (`inet reg_egress`), not firewalld policies
 - Update egress ranges workflow uses the shared commit action instead of git-auto-commit-action
 - Docker Hub cache is zot with on-demand sync, so referrers and attestations are served locally
+- Replaced Watchtower with registry-update.timer, an hourly ./update at UPDATE_MINUTE (#31)
 ### Deprecated
 ### Removed
 ### Deployment Changes

@@ -39,19 +39,34 @@ reads `.env` from the project directory.
 
 | Variable                    | Default        | Purpose                           |
 |-----------------------------|----------------|-----------------------------------|
-| `WATCHTOWER_SCHEDULE`       | `0 18 * * * *` | When watchtower applies updates   |
+| `UPDATE_MINUTE`             | `18`           | Minute past each hour to update   |
 | `REGISTRY_FIREWALL_ENFORCE` | unset          | `true` enforces the host firewall |
 
-`WATCHTOWER_SCHEDULE` is a 6-field cron expression with seconds first:
-`second minute hour day month weekday`. The default runs hourly at 18 minutes
-past the hour. Set a different value in `.env` to update hosts at different
-times, for example:
+See [Scheduled updates](#scheduled-updates) for `UPDATE_MINUTE`.
+
+## Scheduled updates
+
+`update` installs and enables `registry-update.timer`, which runs `update` as root through `registry-update.service` once an hour, at a fixed minute with no random delay. Nothing else updates the containers.
+
+Each run:
+
+1. Pulls the checkout (`git pull --ff-only`) and, when that brought new commits, re-runs the new `update` once.
+2. When run by hand, or when the checkout is at a commit `update` has not applied yet (`registry-firewall-sync.timer` pulls it too), sets up the host: the data folders and their owner, the firewalld zone rules and the bind volumes.
+3. Pulls the images (`docker compose pull`) and runs `docker compose up -d --remove-orphans`, which recreates only the containers whose image or config changed, then removes dangling images (`docker image prune -f`). A run with nothing new recreates nothing.
+4. In the same cases as step 2, runs `firewall/configure`.
+5. Exits non-zero on any failure, so a failed run shows in `systemctl --failed`.
+
+A manual `update` and the timer both hold `/run/registry-update.lock`, so they never overlap: a manual run while the timer's run is active stops with an error, and a timer run while a manual one is active is skipped. As root, `update` runs git as the checkout's owner, so the scheduled pull leaves no root-owned files in the checkout.
+
+When `UPDATE_MINUTE` is unset, the minute comes from the minute field of an old `WATCHTOWER_SCHEDULE` still in `.env` (`0 48 * * * *` gives minute `48`), so a host keeps its old Watchtower minute without an `.env` edit; with neither set, the timer runs at minute `18`. A schedule whose minute is not a single number stops `update` before it changes anything: set `UPDATE_MINUTE` instead. After changing `UPDATE_MINUTE`, run `./update` to apply it.
+
+To update by hand and check the timer:
 
 ```sh
-WATCHTOWER_SCHEDULE="0 48 * * * *"
+./update
+systemctl list-timers registry-update.timer
+journalctl -u registry-update.service --since -1d
 ```
-
-Watchtower removes superseded images after each update (`WATCHTOWER_CLEANUP`).
 
 ## Host firewall
 
@@ -61,7 +76,7 @@ Watchtower removes superseded images after each update (`WATCHTOWER_CLEANUP`).
 |--------------------------------------|-----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `reg_ingress` (nftables)             | LAN -> published port       | the cache (tcp 8081) from the reverse proxies only, since every host reaches it as `docker-cache.markridgwell.com` through Traefik                                                          |
 | `host_out` (nftables `reg_egress`)   | host -> anywhere            | DNS to the fleet's DNS servers, NTP to the router, HTTPS to the proxies, journald uploads to monitoring, GitHub, ghcr.io, Docker Hub, Cloudflare, chaotic-aur, pkgstats, the Arch WKD, ICMP |
-| `docker_fwd` (nftables `reg_egress`) | containers -> outside world | DNS, HTTPS to the proxies, Docker Hub and Cloudflare (the cache's upstream and Watchtower), ghcr.io (Watchtower checks the zot image)                                                       |
+| `docker_fwd` (nftables `reg_egress`) | containers -> outside world | DNS, HTTPS to the proxies, Docker Hub and Cloudflare (the cache's upstream)                                                                                                                 |
 
 SSH to the host is left to the host's base configuration. The zone rules `update` adds for ports 8008, 8080 and 8081 do not filter the published container port (Docker translates it before firewalld's rules run); the host firewall does.
 
@@ -70,7 +85,7 @@ Ingress is an nftables table of its own (`firewall/ingress.nft.template`, loaded
 Two timers keep it current:
 
 * `registry-egress-refresh.timer` (30 seconds after boot, then every 10 minutes) rebuilds the table's address sets for destinations without a stable address: names resolved from DNS (a name that does not resolve keeps its last good addresses), plus GitHub's and Cloudflare's published ranges (`firewall/github-egress-ranges` and `firewall/cloudflare-egress-ranges`). It only loads the table when it differs from the loaded one.
-* `registry-firewall-sync.timer` (every 15 minutes) pulls the checkout and re-runs `firewall/configure` when anything under `firewall/` changed since the commit it last applied. Container changes still wait for `update`.
+* `registry-firewall-sync.timer` (every 15 minutes) pulls the checkout and re-runs `firewall/configure` when anything under `firewall/` changed since the commit it last applied. Container changes are applied by `registry-update.timer` (see [Scheduled updates](#scheduled-updates)).
 
 The `Repo: Update egress ranges` workflow regenerates the two range files daily and commits any change to main, refusing a list that has shrunk by more than a fifth.
 

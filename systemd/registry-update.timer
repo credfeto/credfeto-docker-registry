@@ -1,0 +1,12 @@
+[Unit]
+Description=Hourly update of the docker cache (./update)
+
+[Timer]
+# @UPDATE_MINUTE@ is replaced by ./update with UPDATE_MINUTE from .env, else
+# the minute of an old WATCHTOWER_SCHEDULE, else 18.
+OnCalendar=*-*-* *:@UPDATE_MINUTE@:00
+Persistent=false
+RandomizedDelaySec=0
+
+[Install]
+WantedBy=timers.target

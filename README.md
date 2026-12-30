@@ -24,15 +24,27 @@ WATCHTOWER_SCHEDULE="0 48 * * * *"
 
 Watchtower removes superseded images after each update (`WATCHTOWER_CLEANUP`).
 
+## Referrers proxy
+
+Clients reach the cache through `cache-proxy` (nginx, `referrers-proxy.conf`), which is what publishes port 8081; `cache` itself publishes no port and is reached only on the compose network.
+
+The pull-through cache answers the OCI referrers API (`GET /v2/<repo>/referrers/<digest>`) with 404. containerd takes that as the mirror not supporting referrers and sends the same request straight to Docker Hub, so every pull still contacts Docker Hub (and waits for it to time out where egress is locked down). The proxy answers `GET` and `HEAD` on that path itself with an empty image index, which the OCI distribution spec allows, and passes everything else to the cache unbuffered and without a size limit. To check it:
+
+```sh
+curl -s -i https://docker-cache.markridgwell.com/v2/library/alpine/referrers/sha256:$(printf 'a%.0s' $(seq 64))
+```
+
+returns 200 with `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}`.
+
 ## Host firewall
 
 `update` runs `firewall/configure`, which locks the docker cache down for ingress and egress, the same way as the DNS, monitoring and key servers:
 
-| Filter                                 | Traffic                     | Allowed                                                                                                                                                                       |
-|----------------------------------------|-----------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `reg_ingress` (nftables)               | LAN -> published port       | the cache (tcp 8081) from the reverse proxies only, since every host reaches it as `docker-cache.markridgwell.com` through Traefik                                            |
-| `host_out` (nftables `reg_egress`)     | host -> anywhere            | DNS to the fleet's DNS servers, NTP to the router, HTTPS to the proxies, journald uploads to monitoring, GitHub, ghcr.io, Docker Hub, Cloudflare, chaotic-aur, pkgstats, the Arch WKD, ICMP |
-| `docker_fwd` (nftables `reg_egress`)   | containers -> outside world | DNS, HTTPS to the proxies, Docker Hub and Cloudflare (the cache's upstream and Watchtower), the Alpine CDN (`cache-gc` installs curl and jq when it starts)                    |
+| Filter                               | Traffic                     | Allowed                                                                                                                                                                                     |
+|--------------------------------------|-----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `reg_ingress` (nftables)             | LAN -> published port       | the cache (tcp 8081) from the reverse proxies only, since every host reaches it as `docker-cache.markridgwell.com` through Traefik                                                          |
+| `host_out` (nftables `reg_egress`)   | host -> anywhere            | DNS to the fleet's DNS servers, NTP to the router, HTTPS to the proxies, journald uploads to monitoring, GitHub, ghcr.io, Docker Hub, Cloudflare, chaotic-aur, pkgstats, the Arch WKD, ICMP |
+| `docker_fwd` (nftables `reg_egress`) | containers -> outside world | DNS, HTTPS to the proxies, Docker Hub and Cloudflare (the cache's upstream and Watchtower), the Alpine CDN (`cache-gc` installs curl and jq when it starts)                                 |
 
 SSH to the host is left to the host's base configuration. The zone rules `update` adds for ports 8008, 8080 and 8081 do not filter the published container port (Docker translates it before firewalld's rules run); the host firewall does.
 

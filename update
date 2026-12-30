@@ -30,6 +30,10 @@ sudo docker volume create \
   --opt device=/data/cache \
   registry-cache-data
 
+# The proxy runs as a non-root user, so its config must be world-readable
+# whatever umask the checkout was made with.
+chmod a+r "$(dirname "$(readlink -f "$0")")/referrers-proxy.conf"
+
 sudo docker compose pull && sudo docker compose up -d --remove-orphans
 
 # Ingress/egress lockdown (nftables + firewalld policies); observation mode

@@ -23,12 +23,14 @@ through Traefik). Hosts list it in Docker's `registry-mirrors`. Its config is
   are removed, then their unreferenced blobs.
 * **Access**: anonymous read only; nothing can be pushed to it.
 
-zot runs as the image's nonroot user (uid 65532). `update` creates its storage
-directory, `/data/cache/zot`, owned by that user, and mounts it as the
-`zot-cache-data` volume. The previous `registry` cache data in `/data/cache`
-(the `docker` folder) is not reused: the first pull of each image after the
-switch is a cold fill from Docker Hub. Once the new cache is serving, the old
-data can be removed by hand with `sudo rm -rf /data/cache/docker`.
+zot runs as the image's nonroot user (uid 65532) and keeps the existing
+`registry-cache-data` volume (`/data/cache`); `update` hands the folder's
+contents to that user. zot stores each repository in its own folder there,
+next to the old `registry` data in `/data/cache/docker/registry`, which it
+can't read as images: the first pull of each image after the switch is a cold
+fill from Docker Hub. Once the new cache is serving, remove the old data by
+hand with `sudo rm -rf /data/cache/docker/registry` (not all of
+`/data/cache/docker`: zot keeps Docker Hub's `docker/*` images there too).
 
 ## Configuration
 

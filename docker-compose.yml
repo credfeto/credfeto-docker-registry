@@ -19,7 +19,7 @@ services:
       - "8081:5000/tcp"
     volumes:
       - ./zot-config.json:/etc/zot/config.json:ro
-      - zot-cache-data:/var/lib/zot
+      - registry-cache-data:/var/lib/zot
     healthcheck:
       test:
         - CMD
@@ -35,6 +35,6 @@ volumes:
   registry-data:
     name: registry-data
     external: true
-  zot-cache-data:
-    name: zot-cache-data
+  registry-cache-data:
+    name: registry-cache-data
     external: true

@@ -59,7 +59,7 @@ Watchtower removes superseded images after each update (`WATCHTOWER_CLEANUP`).
 |--------------------------------------|-----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `reg_ingress` (nftables)             | LAN -> published port       | the cache (tcp 8081) from the reverse proxies only, since every host reaches it as `docker-cache.markridgwell.com` through Traefik                                                          |
 | `host_out` (nftables `reg_egress`)   | host -> anywhere            | DNS to the fleet's DNS servers, NTP to the router, HTTPS to the proxies, journald uploads to monitoring, GitHub, ghcr.io, Docker Hub, Cloudflare, chaotic-aur, pkgstats, the Arch WKD, ICMP |
-| `docker_fwd` (nftables `reg_egress`) | containers -> outside world | DNS, HTTPS to the proxies, Docker Hub and Cloudflare (the cache's upstream and Watchtower), the Alpine CDN (unused since `cache-gc` was removed)                                            |
+| `docker_fwd` (nftables `reg_egress`) | containers -> outside world | DNS, HTTPS to the proxies, Docker Hub and Cloudflare (the cache's upstream and Watchtower), ghcr.io (Watchtower checks the zot image)                                                       |
 
 SSH to the host is left to the host's base configuration. The zone rules `update` adds for ports 8008, 8080 and 8081 do not filter the published container port (Docker translates it before firewalld's rules run); the host firewall does.
 

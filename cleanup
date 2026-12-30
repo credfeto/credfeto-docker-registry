@@ -88,4 +88,3 @@ cleanup_registry() {
 }
 
 cleanup_registry "http://localhost:8080" "registry_docker"
-cleanup_registry "http://localhost:8081" "cache"

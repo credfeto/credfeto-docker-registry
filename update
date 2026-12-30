@@ -10,6 +10,15 @@ fi
 [ -d /data/registry ] || sudo mkdir -p /data/registry
 [ -d /data/cache ] || sudo mkdir -p /data/cache
 
+# zot runs as the image's nonroot user (65532) and uses the existing cache
+# folder, so everything in it must belong to that user: zot lists every folder
+# at its root (including the old registry's docker/ tree) and refuses to start
+# if one can't be read. Only files not already owned are changed, so re-runs
+# are quick. Its config must also be readable by it.
+ZOT_UID=65532
+sudo find /data/cache \( ! -user "$ZOT_UID" -o ! -group "$ZOT_UID" \) -exec chown -h "$ZOT_UID:$ZOT_UID" {} +
+chmod 0644 "$(dirname "$(readlink -f "$0")")/zot-config.json"
+
 sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.0/8" port protocol="tcp" port="8008" accept'
 sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.0.0/16" port protocol="tcp" port="8080" accept'
 sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="172.16.0.0/12" port protocol="tcp" port="8080" accept'
@@ -30,6 +39,8 @@ sudo docker volume create \
   --opt device=/data/cache \
   registry-cache-data
 
+# --remove-orphans also stops and removes the old cache-gc container, which is
+# no longer in the compose file; the cache container is recreated as zot.
 sudo docker compose pull && sudo docker compose up -d --remove-orphans
 
 # Ingress/egress lockdown (nftables + firewalld policies); observation mode

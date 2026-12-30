@@ -16,7 +16,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 ### Added
 - Example environment file (.env.example) and a README Configuration section documenting settings
 ### Fixed
-- Firewall: allow Docker Hub's CloudFront blob CDN (`production.cloudfront.docker.com`) for cold fills
+- Firewall: allow Docker Hub's CloudFront CDN (`production.cloudfront.docker.com`) for cold fills
 - Firewall: egress runs take a lock and use a unique temp file so concurrent runs no longer fail
 - Firewall: resolved CDN-fronted destinations stay allowed for 7 days after last seen
 - `./update` re-runs itself after `git pull`, so update script changes take effect on the same run
@@ -24,8 +24,9 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 ### Changed
 - Watchtower now removes old images after updating containers (WATCHTOWER_CLEANUP=true)
 - Watchtower schedule is configurable with WATCHTOWER_SCHEDULE instead of WATCHTOWER_POLL_INTERVAL
-- Host egress firewall is one atomic nftables table (`inet reg_egress`) instead of firewalld policies
+- Host egress firewall is one atomic nftables table (`inet reg_egress`), not firewalld policies
 - Update egress ranges workflow uses the shared commit action instead of git-auto-commit-action
+- Docker Hub cache is zot with on-demand sync, so referrers and attestations are served locally
 ### Deprecated
 ### Removed
 ### Deployment Changes

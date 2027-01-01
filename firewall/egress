@@ -101,9 +101,9 @@ HOST_HTTPS_SETS = [
     "dhcf",
 ]
 # The cache (zot) syncs Docker Hub on demand (registry-1.docker.io,
-# auth.docker.io, and the Cloudflare and CloudFront blob CDNs), and
-# Watchtower checks Docker Hub and ghcr.io (the zot image) for new images.
-CONTAINER_HTTPS_SETS = ["cfnet", "dhreg", "dhauth", "dhcdn", "dhcf", "ghcr"]
+# auth.docker.io, and the Cloudflare and CloudFront blob CDNs). Image updates
+# are pulled by the host (./update), not by a container.
+CONTAINER_HTTPS_SETS = ["cfnet", "dhreg", "dhauth", "dhcdn", "dhcf"]
 
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
 

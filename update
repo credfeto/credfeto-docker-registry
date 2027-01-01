@@ -1,50 +1,302 @@
-#! /bin/sh
+#!/bin/sh
 
-# sh has already parsed this script, so changes the pull brings to it would
-# only take effect on the next run. Re-run the freshly pulled copy once.
-if [ "${UPDATE_ALREADY_PULLED:-}" != "1" ]; then
-    git pull
-    UPDATE_ALREADY_PULLED=1 exec "$(readlink -f "$0")" "$@"
+# Brings the docker cache up to date with this repo and its images: pulls the
+# checkout (re-running itself once if that changed it), pulls the images and
+# recreates only the containers whose image or config changed.
+#
+# Run it by hand as a user with sudo, or as root. registry-update.timer runs
+# it as root every hour at UPDATE_MINUTE (see README.md, "Scheduled updates");
+# this script installs and enables that timer itself. A manual run and the
+# timer never overlap: both hold /run/registry-update.lock.
+#
+# A manual run, or any run where the checkout is at a commit this script has
+# not applied yet, also sets up the host: data folders and their owner,
+# firewalld rules, the bind volumes and firewall/configure. A run from the
+# timer with nothing new only pulls the images and recreates what changed.
+# Any failure exits non-zero, so a failed scheduled run shows in
+# `systemctl --failed`.
+
+set -eu
+
+die() {
+    printf '\n\033[31m✗\033[0m %s\n' "$*" >&2
+    exit 1
+}
+
+success() {
+    printf '\n\033[32m✓\033[0m %s\n' "$*"
+}
+
+info() {
+    printf '\n\033[32m→\033[0m %s\n' "$*"
+}
+
+is_root() {
+    [ "$(id -u)" -eq 0 ]
+}
+
+# Root (the timer) runs commands directly; anyone else goes through sudo.
+as_root() {
+    if is_root; then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
+
+# Prints the last value set for key $1 in .env, without one pair of
+# surrounding double or single quotes (as Docker Compose reads it).
+env_value() {
+    [ -f "${ENV_FILE}" ] || return 0
+    sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "${ENV_FILE}" | tail -n 1 \
+        | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e t -e "s/^'\\(.*\\)'\$/\\1/"
+}
+
+# Prints the minute (00-59) registry-update.timer fires at: UPDATE_MINUTE, else
+# the minute field of the host's old WATCHTOWER_SCHEDULE (a 6-field cron with
+# seconds, "0 18 * * * *", or a 5-field one, "18 * * * *"), so a host keeps its
+# old slot without an .env edit; else DEFAULT_UPDATE_MINUTE.
+update_minute() {
+    minute="$(env_value UPDATE_MINUTE)"
+    source_name="UPDATE_MINUTE"
+
+    if [ -z "${minute}" ]; then
+        schedule="$(env_value WATCHTOWER_SCHEDULE)"
+        source_name="WATCHTOWER_SCHEDULE"
+
+        # The fields hold '*', which must not glob.
+        set -f
+        # shellcheck disable=SC2086 # intentional word splitting into the cron fields
+        set -- ${schedule}
+        set +f
+
+        case "$#" in
+            6) minute="$2" ;;
+            5) minute="$1" ;;
+            0) minute="" ;;
+            *) die "WATCHTOWER_SCHEDULE in ${ENV_FILE} is not a 5 or 6 field cron expression - set UPDATE_MINUTE" ;;
+        esac
+    fi
+
+    if [ -z "${minute}" ]; then
+        minute="${DEFAULT_UPDATE_MINUTE}"
+        source_name="the default"
+    fi
+
+    case "${minute}" in
+        [0-9]) minute="0${minute}" ;;
+        [0-5][0-9]) ;;
+        *) die "The update minute from ${source_name} is '${minute}', not a single minute 0-59 - set UPDATE_MINUTE in ${ENV_FILE}" ;;
+    esac
+
+    printf '%s\n' "${minute}"
+}
+
+# Runs git in the checkout. As root, git runs as the checkout's owner, so a
+# scheduled pull neither trips git's safe.directory ownership check nor leaves
+# root-owned files in .git that a later pull by that user could not replace.
+repo_git() {
+    if is_root && [ "${REPO_OWNER}" != "root" ]; then
+        command -v runuser > /dev/null 2>&1 || die "runuser is required to run git as ${REPO_OWNER}"
+        owner_home="$(getent passwd "${REPO_OWNER}" | cut -d: -f6)"
+        [ -n "${owner_home}" ] || die "Could not find the home directory of ${REPO_OWNER}"
+        runuser -u "${REPO_OWNER}" -- env HOME="${owner_home}" git -C "${BASEDIR}" "$@"
+    else
+        git -C "${BASEDIR}" "$@"
+    fi
+}
+
+# Installs a unit file when it differs from the installed one. Prints its name
+# when it changed.
+install_unit() {
+    source_file="$1"
+    unit="$2"
+    target="${SYSTEMD_DIR}/${unit}"
+
+    if [ -f "${target}" ] && cmp -s "${source_file}" "${target}"; then
+        return
+    fi
+
+    as_root install -m 644 "${source_file}" "${target}" || die "Failed to install ${target}"
+    printf '%s\n' "${unit}"
+}
+
+ensure_update_timer() {
+    minute="$(update_minute)"
+
+    as_root ln -sfn "${SELF}" "${UPDATE_LINK}" || die "Failed to link ${UPDATE_LINK}"
+
+    timer_tmp="$(mktemp "${TMPDIR:-/tmp}/registry-update.timer.XXXXXX")" || die "Failed to create a temporary file"
+    trap 'rm -f "${timer_tmp}"' EXIT HUP INT TERM
+    sed -e "s|@UPDATE_MINUTE@|${minute}|g" "${BASEDIR}/systemd/registry-update.timer" > "${timer_tmp}" \
+        || die "Failed to render registry-update.timer"
+
+    changed="$(install_unit "${BASEDIR}/systemd/registry-update.service" registry-update.service)"
+    changed="${changed}$(install_unit "${timer_tmp}" registry-update.timer)"
+
+    rm -f "${timer_tmp}"
+    trap - EXIT HUP INT TERM
+
+    if [ -n "${changed}" ]; then
+        info "Installing registry-update.timer (hourly at minute ${minute})"
+        as_root systemctl daemon-reload || die "Failed to reload systemd"
+        as_root systemctl enable registry-update.timer > /dev/null 2>&1 || die "Failed to enable registry-update.timer"
+        # Restarting the timer leaves a running registry-update.service alone.
+        as_root systemctl restart registry-update.timer || die "Failed to start registry-update.timer"
+        return
+    fi
+
+    as_root systemctl is-enabled --quiet registry-update.timer \
+        || as_root systemctl enable registry-update.timer > /dev/null 2>&1 || die "Failed to enable registry-update.timer"
+    as_root systemctl is-active --quiet registry-update.timer \
+        || as_root systemctl start registry-update.timer || die "Failed to start registry-update.timer"
+}
+
+# Creates a docker volume bound to a host folder; one that exists is left as
+# it is.
+bind_volume() {
+    name="$1"
+    device="$2"
+
+    as_root docker volume inspect "${name}" > /dev/null 2>&1 && return 0
+    as_root docker volume create --opt type=none --opt o=bind --opt device="${device}" "${name}" > /dev/null \
+        || die "Failed to create the docker volume ${name}"
+}
+
+# The host set-up a manual run or a new commit needs: data folders and their
+# owner, firewalld zone rules and the bind volumes.
+host_setup() {
+    as_root mkdir -p /data/registry /data/cache || die "Failed to create the data folders"
+
+    # zot runs as the image's nonroot user (65532) and uses the existing cache
+    # folder, so everything in it must belong to that user: zot lists every
+    # folder at its root (including the old registry's docker/ tree) and
+    # refuses to start if one can't be read. Only files not already owned are
+    # changed, so re-runs are quick. Its config must also be readable by it.
+    as_root find /data/cache \( ! -user "${ZOT_UID}" -o ! -group "${ZOT_UID}" \) -exec chown -h "${ZOT_UID}:${ZOT_UID}" {} + \
+        || die "Failed to give /data/cache to the zot user"
+    chmod 0644 "${BASEDIR}/zot-config.json" || die "Failed to make zot-config.json readable"
+
+    for rule in \
+        'rule family="ipv4" source address="10.0.0.0/8" port protocol="tcp" port="8008" accept' \
+        'rule family="ipv4" source address="192.168.0.0/16" port protocol="tcp" port="8080" accept' \
+        'rule family="ipv4" source address="172.16.0.0/12" port protocol="tcp" port="8080" accept' \
+        'rule family="ipv4" source address="10.0.0.0/8" port protocol="tcp" port="8081" accept' \
+        'rule family="ipv4" source address="192.168.0.0/16" port protocol="tcp" port="8081" accept' \
+        'rule family="ipv4" source address="172.16.0.0/12" port protocol="tcp" port="8081" accept'; do
+        as_root firewall-cmd --quiet --permanent --add-rich-rule="${rule}" || die "Failed to add the firewalld rule: ${rule}"
+    done
+    as_root firewall-cmd --quiet --reload || die "Failed to reload firewalld"
+
+    bind_volume registry-data /data/registry
+    bind_volume registry-cache-data /data/cache
+}
+
+SELF="$(readlink -f "$0")"
+BASEDIR="$(dirname "${SELF}")"
+ENV_FILE="${BASEDIR}/.env"
+# Keep in sync with systemd/registry-update.service.
+LOCK_FILE="/run/registry-update.lock"
+UPDATE_LINK="/usr/local/sbin/registry-update"
+SYSTEMD_DIR="/etc/systemd/system"
+# Keep the directory in sync with firewall/configure.
+APPLIED_HEAD_FILE="/var/lib/credfeto-docker-registry/update-applied-head"
+# The minute of the old Watchtower default (0 18 * * * *), so a host with no
+# schedule in .env keeps its slot.
+DEFAULT_UPDATE_MINUTE="18"
+ZOT_UID=65532
+
+# --- One run at a time. registry-update.service takes the lock itself and
+# sets REGISTRY_UPDATE_LOCKED; a manual run takes it here and runs this script
+# again under it.
+if [ "${REGISTRY_UPDATE_LOCKED:-}" != "1" ]; then
+    command -v flock > /dev/null 2>&1 || die "flock is required"
+
+    if ! is_root; then
+        # Only root can create files in /run; anyone can lock an existing one.
+        command -v sudo > /dev/null 2>&1 || die "sudo is required"
+        sudo touch "${LOCK_FILE}" || die "Failed to create ${LOCK_FILE}"
+    fi
+
+    lock_status=0
+    REGISTRY_UPDATE_LOCKED=1 flock -n -E 75 "${LOCK_FILE}" "${SELF}" "$@" || lock_status=$?
+    [ "${lock_status}" -ne 75 ] || die "Another update is already running (${LOCK_FILE} is locked)"
+    exit "${lock_status}"
 fi
 
-[ -d /data/registry ] || sudo mkdir -p /data/registry
-[ -d /data/cache ] || sudo mkdir -p /data/cache
+cd "${BASEDIR}" || die "Could not change to ${BASEDIR}"
 
-# zot runs as the image's nonroot user (65532) and uses the existing cache
-# folder, so everything in it must belong to that user: zot lists every folder
-# at its root (including the old registry's docker/ tree) and refuses to start
-# if one can't be read. Only files not already owned are changed, so re-runs
-# are quick. Its config must also be readable by it.
-ZOT_UID=65532
-sudo find /data/cache \( ! -user "$ZOT_UID" -o ! -group "$ZOT_UID" \) -exec chown -h "$ZOT_UID:$ZOT_UID" {} +
-chmod 0644 "$(dirname "$(readlink -f "$0")")/zot-config.json"
+command -v git > /dev/null 2>&1 || die "git is required"
+command -v docker > /dev/null 2>&1 || die "docker is required"
+is_root || command -v sudo > /dev/null 2>&1 || die "sudo is required"
 
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.0/8" port protocol="tcp" port="8008" accept'
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.0.0/16" port protocol="tcp" port="8080" accept'
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="172.16.0.0/12" port protocol="tcp" port="8080" accept'
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.0/8" port protocol="tcp" port="8081" accept'
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.0.0/16" port protocol="tcp" port="8081" accept'
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="172.16.0.0/12" port protocol="tcp" port="8081" accept'
+# Fail on a bad UPDATE_MINUTE before changing anything.
+update_minute > /dev/null
 
-sudo firewall-cmd --reload
-sudo docker volume create \
-  --opt type=none \
-  --opt o=bind \
-  --opt device=/data/registry \
-  registry-data
+REPO_OWNER="$(stat -c %U "${BASEDIR}/.git")" || die "Could not find the owner of ${BASEDIR}/.git"
 
-sudo docker volume create \
-  --opt type=none \
-  --opt o=bind \
-  --opt device=/data/cache \
-  registry-cache-data
+# --- Pull the checkout; a run that changed it re-runs itself once, so the
+# rest of the run is the new script.
+if [ "${REGISTRY_UPDATE_PULLED:-}" != "1" ]; then
+    # Refresh the egress table BEFORE the pull, as firewall/sync does: the pull
+    # needs github.com, whose address rotates often. A failed refresh is only
+    # a warning; the pull reports the real outcome.
+    if [ -x /usr/local/bin/registry-egress ]; then
+        as_root /usr/local/bin/registry-egress || info "Warning: the egress refresh failed"
+    fi
 
-# --remove-orphans also stops and removes the old cache-gc container, which is
-# no longer in the compose file; the cache container is recreated as zot.
-sudo docker compose pull && sudo docker compose up -d --remove-orphans
+    before="$(repo_git rev-parse HEAD)" || die "Failed to read the current commit"
+    repo_git pull --ff-only --quiet || die "Failed to pull latest changes"
+    after="$(repo_git rev-parse HEAD)" || die "Failed to read the current commit"
 
-# Ingress/egress lockdown (nftables + firewalld policies); observation mode
-# unless REGISTRY_FIREWALL_ENFORCE=true in .env. Runs after the containers
-# exist, because Docker creates the docker zone the policies refer to. See
-# README.md, "Host firewall".
-sudo "$(dirname "$(readlink -f "$0")")/firewall/configure" || exit 1
+    if [ "${before}" != "${after}" ]; then
+        info "Repo updated from ${before} to ${after}; re-running the new ./update"
+        exec env REGISTRY_UPDATE_PULLED=1 "${SELF}" "$@"
+    fi
+fi
+
+# --- firewall/sync pulls this checkout too, so "new commits" means a HEAD this
+# script has not applied yet, not just what this run's pull brought.
+head="$(repo_git rev-parse HEAD)" || die "Failed to read the current commit"
+applied="$(cat "${APPLIED_HEAD_FILE}" 2> /dev/null || true)"
+
+setup=0
+if [ "${head}" != "${applied}" ] || [ "${REGISTRY_UPDATE_TRIGGER:-manual}" != "timer" ]; then
+    setup=1
+fi
+
+if [ "${setup}" = "1" ]; then
+    info "Setting up the host"
+    host_setup
+fi
+
+# --- Pull the images; up -d recreates only the containers whose image or
+# config changed, and --remove-orphans removes containers of services no
+# longer in docker-compose.yml (the old watchtower and cache-gc).
+info "Pulling images and recreating changed containers"
+as_root docker compose pull --quiet || die "Failed to pull docker images"
+as_root docker compose up -d --remove-orphans || die "Failed to start docker compose services"
+
+# A pull that moves a tag leaves the previous image dangling once up -d
+# recreates the container. Prune only dangling images (no -a), so nothing in
+# use and nothing tagged is removed.
+as_root docker image prune -f > /dev/null || die "Failed to prune dangling docker images"
+
+if [ "${setup}" = "1" ]; then
+    # Ingress/egress lockdown (nftables + firewalld policies); observation
+    # mode unless REGISTRY_FIREWALL_ENFORCE=true in .env. Runs after the
+    # containers exist, because Docker creates the docker zone the policies
+    # refer to. See README.md, "Host firewall". configure records the applied
+    # commit with git as root, so trust the checkout for that run whoever
+    # owns it.
+    info "Configuring the host firewall"
+    as_root env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="${BASEDIR}" \
+        "${BASEDIR}/firewall/configure" || die "Failed to configure the host firewall"
+fi
+
+ensure_update_timer
+
+as_root install -d -m 755 "$(dirname "${APPLIED_HEAD_FILE}")" || die "Failed to create $(dirname "${APPLIED_HEAD_FILE}")"
+printf '%s\n' "${head}" | as_root tee "${APPLIED_HEAD_FILE}" > /dev/null || die "Failed to record the applied commit"
+
+success "Update complete"

@@ -21,6 +21,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 - Firewall: resolved CDN-fronted destinations stay allowed for 7 days after last seen
 - `./update` re-runs itself after `git pull`, so update script changes take effect on the same run
 - Invalid ':r' volume mode in docker-compose.yml corrected to ':ro' so volumes mount read-only
+- Registry cache healthcheck runs every 60 s instead of 5 s, cutting disk reads of the zot binary
 ### Changed
 - Watchtower now removes old images after updating containers (WATCHTOWER_CLEANUP=true)
 - Watchtower schedule is configurable with WATCHTOWER_SCHEDULE instead of WATCHTOWER_POLL_INTERVAL

@@ -2,7 +2,7 @@
 Description=Hourly update of the docker cache (./update)
 
 [Timer]
-# @UPDATE_MINUTE@ is replaced by ./update with UPDATE_MINUTE from .env, else
+# @UPDATE_MINUTE@ is replaced by ./install with UPDATE_MINUTE from .env, else
 # the minute of an old WATCHTOWER_SCHEDULE, else 18.
 OnCalendar=*-*-* *:@UPDATE_MINUTE@:00
 Persistent=false

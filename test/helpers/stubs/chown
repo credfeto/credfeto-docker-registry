@@ -1,0 +1,5 @@
+#!/bin/sh
+
+# Stands in for chown: records the call and changes nothing.
+
+printf 'chown %s\n' "$*" >> "${STUB_LOG}"

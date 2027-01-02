@@ -1,0 +1,59 @@
+--- # PR: run every test in the repo (./acceptance-test)
+name: "PR: Acceptance Tests"
+on:
+  # No paths filter: this is a required check, so it has to report on every PR.
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review, unlocked]
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{github.workflow}}-${{github.ref}}"
+  cancel-in-progress: true
+
+jobs:
+  # @@required: merge
+  acceptance-test:
+    runs-on: >-
+      ${{github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name != github.repository
+      && 'ubuntu-latest'
+      || (startsWith(vars.CHECK_ENVIRONMENT, '[')
+      && fromJSON(vars.CHECK_ENVIRONMENT)
+      || vars.CHECK_ENVIRONMENT
+      || 'ubuntu-latest')}}
+    steps:
+      - name: "Initialise Workspace"
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: sudo chown -R "$USER:$USER" "$GITHUB_WORKSPACE"
+
+      - name: "Checkout Source"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          fetch-depth: 1
+          persist-credentials: false
+
+      # A self-hosted runner may already have them; install only what is missing.
+      - name: "Install bats and GNU parallel"
+        shell: bash
+        run: |
+          missing=()
+          command -v bats > /dev/null || missing+=(bats)
+          command -v parallel > /dev/null || missing+=(parallel)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends "${missing[@]}"
+          fi
+          bats --version
+
+      # test/*.bats run install, update, uninstall, reset, firewall/configure
+      # and firewall/sync on a throwaway host under a temporary root
+      # (test/helpers/host.bash). No root needed.
+      - name: "Run the acceptance tests"
+        shell: bash
+        run: ./acceptance-test

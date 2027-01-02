@@ -1,7 +1,11 @@
 #!/bin/sh
 
-# Locks the docker cache's firewall down for ingress and egress. Called by
-# ../update as root.
+# Locks the docker cache's firewall down for ingress and egress. Run
+# as root by ../update when it applies a commit (and so by ../install, which
+# ends by running ../update) and by ./sync when the firewall config changed.
+# It installs the programs and files the firewall units run and read, and
+# (re)loads the tables; ../install sets up the units themselves (systemd/), so
+# it fails until ../install has run once.
 #
 # Ingress to the published container port: an nftables table of its own,
 # reg_ingress (ingress.nft.template, loaded by registry-ingress-firewall
@@ -29,30 +33,34 @@
 
 set -eu
 
-die() {
-    printf '\n\033[31m✗\033[0m %s\n' "$*" >&2
-    exit 1
-}
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+BASEDIR="$(dirname "${SCRIPT_DIR}")"
+ENV_FILE="${BASEDIR}/.env"
 
-info() {
-    printf '\n\033[32m→\033[0m %s\n' "$*"
-}
+# shellcheck source=../lib/log.sh
+. "${BASEDIR}/lib/log.sh"
+# shellcheck source=../lib/root.sh
+. "${BASEDIR}/lib/root.sh"
+# shellcheck source=../lib/env.sh
+. "${BASEDIR}/lib/env.sh"
+# shellcheck source=../lib/git.sh
+. "${BASEDIR}/lib/git.sh"
+# shellcheck source=../lib/state.sh
+. "${BASEDIR}/lib/state.sh"
+# shellcheck source=../lib/units.sh
+. "${BASEDIR}/lib/units.sh"
 
-[ "$(id -u)" -eq 0 ] || die "must run as root"
+is_root || die "must run as root"
 
 # One run at a time: registry-firewall-sync.timer can fire while ./update (or
 # a manual run) is still configuring, and concurrent firewall changes would trip
 # over each other.
-exec 9> /run/lock/credfeto-docker-registry-firewall.lock
+exec 9> "${REGISTRY_UPDATE_ROOT:-}/run/lock/credfeto-docker-registry-firewall.lock"
 flock 9
 
-SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-ENV_FILE="${SCRIPT_DIR}/../.env"
-
-env_value() {
-    [ -f "${ENV_FILE}" ] || return 0
-    grep -E "^[[:space:]]*$1[[:space:]]*=" "${ENV_FILE}" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//'
-}
+for UNIT in ${REGISTRY_BOOT_SERVICES} registry-egress-refresh.service; do
+    [ -f "${SYSTEMD_DIR}/${UNIT}" ] || die "${UNIT} is not installed; run ./install first"
+done
 
 ENFORCE="false"
 INGRESS_ACTION="# observation mode: log only"
@@ -93,12 +101,12 @@ if command -v firewall-cmd > /dev/null 2>&1 && firewall-cmd --state > /dev/null 
         firewall-cmd --reload > /dev/null
     fi
 fi
-rm -f /usr/local/bin/registry-refresh-egress-ipsets
+rm -f "${LEGACY_EGRESS_REFRESH_BIN}"
 
 info "Configuring firewall (enforce ${ENFORCE})..."
 
 # --- Ingress to the published container port (nftables) ---
-install -d -m 755 /etc/credfeto-docker-registry
+install -d -m 755 "${CONFIG_DIR}"
 nft_list() {
     printf '%s' "$*" | sed 's/ /, /g'
 }
@@ -107,47 +115,28 @@ nft_list() {
 sed -e "s|@INGRESS_ACTION@|${INGRESS_ACTION}|" \
     -e "s|@PROXIES4@|$(nft_list ${PROXIES_V4})|" \
     -e "s|@PROXIES6@|$(nft_list ${PROXIES_V6})|" \
-    "${SCRIPT_DIR}/ingress.nft.template" > /etc/credfeto-docker-registry/ingress.nft.new
-nft -c -f /etc/credfeto-docker-registry/ingress.nft.new || die "ingress.nft does not parse"
-mv /etc/credfeto-docker-registry/ingress.nft.new /etc/credfeto-docker-registry/ingress.nft
-install -m 644 "${SCRIPT_DIR}/registry-ingress-firewall.service" /etc/systemd/system/registry-ingress-firewall.service
+    "${SCRIPT_DIR}/ingress.nft.template" > "${CONFIG_DIR}/ingress.nft.new"
+nft -c -f "${CONFIG_DIR}/ingress.nft.new" || die "ingress.nft does not parse"
+mv "${CONFIG_DIR}/ingress.nft.new" "${CONFIG_DIR}/ingress.nft"
 
-# --- The egress table and its refresh timer ---
-install -m 755 "${SCRIPT_DIR}/egress" /usr/local/bin/registry-egress
-install -d -m 755 /usr/local/share/credfeto-docker-registry
-install -m 644 "${SCRIPT_DIR}/github-egress-ranges" /usr/local/share/credfeto-docker-registry/github-egress-ranges
-install -m 644 "${SCRIPT_DIR}/cloudflare-egress-ranges" /usr/local/share/credfeto-docker-registry/cloudflare-egress-ranges
-install -m 644 "${SCRIPT_DIR}/registry-egress-refresh.service" /etc/systemd/system/registry-egress-refresh.service
-install -m 644 "${SCRIPT_DIR}/registry-egress-refresh.timer" /etc/systemd/system/registry-egress-refresh.timer
+# --- The egress table, refreshed by registry-egress-refresh.timer ---
+install -m 755 "${SCRIPT_DIR}/egress" "${EGRESS_BIN}"
+install -d -m 755 "${SHARE_DIR}"
+install -m 644 "${SCRIPT_DIR}/github-egress-ranges" "${SHARE_DIR}/github-egress-ranges"
+install -m 644 "${SCRIPT_DIR}/cloudflare-egress-ranges" "${SHARE_DIR}/cloudflare-egress-ranges"
 
-# --- Keep the firewall in step with the repo (like sync-zones on the DNS
-# servers): firewall/sync pulls and re-runs this script when the firewall
-# config changes, e.g. the daily egress-ranges commit. A symlink, so the script
-# finds the checkout it lives in.
-ln -sfn "${SCRIPT_DIR}/sync" /usr/local/sbin/registry-firewall-sync
-install -m 644 "${SCRIPT_DIR}/registry-firewall-sync.service" /etc/systemd/system/registry-firewall-sync.service
-install -m 644 "${SCRIPT_DIR}/registry-firewall-sync.timer" /etc/systemd/system/registry-firewall-sync.timer
+# The settings firewall/egress reads, written before the tables load so that
+# no run picks up stale ones. Keep the paths in sync with firewall/egress.
+install -d -m 755 "${STATE_DIR}"
+printf '%s\n' "${ENFORCE}" > "${STATE_DIR}/egress-enforce"
 
-# The settings firewall/egress reads, written before the timers restart so
-# that no run picks up stale ones. Keep the paths in sync with firewall/egress.
-install -d -m 755 /var/lib/credfeto-docker-registry
-printf '%s\n' "${ENFORCE}" > /var/lib/credfeto-docker-registry/egress-enforce
-
-systemctl daemon-reload
-systemctl enable registry-ingress-firewall.service > /dev/null 2>&1
 # restart re-loads the table atomically (the file deletes and recreates it).
 systemctl restart registry-ingress-firewall.service || die "Failed to load the ingress firewall"
-for UNIT in registry-egress-refresh.timer registry-firewall-sync.timer; do
-    systemctl enable "${UNIT}" > /dev/null 2>&1
-    # restart, not just enable --now: an already-active timer keeps its old
-    # schedule otherwise.
-    systemctl restart "${UNIT}"
-done
-# Load the table now rather than at the timer's first run.
-/usr/local/bin/registry-egress
+# Load the table now rather than at the timer's next run.
+"${EGRESS_BIN}" || die "Failed to load the egress table"
 
-# Record the commit whose firewall config is now live; firewall/sync compares
-# against it. Keep the path in sync with firewall/sync.
-git -C "${SCRIPT_DIR}" rev-parse HEAD > /var/lib/credfeto-docker-registry/firewall-applied-head
+# Record the commit whose firewall config is now live; ./sync compares
+# against it. Keep the path in sync with ./sync.
+repo_git rev-parse HEAD > "${STATE_DIR}/firewall-applied-head" || die "Failed to record the applied commit"
 
 info "Firewall configured (enforce ${ENFORCE})."

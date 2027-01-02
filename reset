@@ -1,0 +1,17 @@
+#!/bin/sh
+
+# Removes the set-up (./uninstall, keeping the data and .env) and sets the host
+# up again from scratch (./install, which ends by running ./update), so it
+# ends in the same state as a fresh ./install.
+
+set -eu
+
+BASEDIR="$(dirname "$(readlink -f "$0")")"
+
+# shellcheck source=lib/log.sh
+. "${BASEDIR}/lib/log.sh"
+
+[ "$#" -eq 0 ] || die "Usage: reset"
+
+"${BASEDIR}/uninstall" || die "./uninstall failed"
+"${BASEDIR}/install" || die "./install failed"

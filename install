@@ -1,0 +1,141 @@
+#!/bin/sh
+
+# Sets up everything the docker cache needs on the host, then runs ./update:
+# the data folders (/data/registry, /data/cache) with the cache owned by the
+# zot user, the Docker volumes bound to them, the firewalld zone rules for the
+# registry ports (lib/firewall.sh), the systemd units and timers from
+# systemd/ (registry-update.timer, registry-firewall-sync.timer,
+# registry-egress-refresh.timer and registry-ingress-firewall.service, which
+# loads the ingress table at boot), and the /usr/local/sbin/registry-update
+# and registry-firewall-sync links. Idempotent: safe to re-run, and the way to
+# re-apply the host set-up by hand.
+#
+# ./update runs `./install --no-update` itself when a commit it applies
+# changed the units (see INSTALL_PATHS in lib/state.sh); --no-update sets up
+# the host and returns without running ./update. The host firewall tables are
+# applied by ./update, through firewall/configure. Run it as a user with sudo,
+# or as root. It holds the update lock (lib/lock.sh) throughout.
+
+set -eu
+
+SELF="$(readlink -f "$0")"
+BASEDIR="$(dirname "${SELF}")"
+ENV_FILE="${BASEDIR}/.env"
+
+# shellcheck source=lib/log.sh
+. "${BASEDIR}/lib/log.sh"
+# shellcheck source=lib/root.sh
+. "${BASEDIR}/lib/root.sh"
+# shellcheck source=lib/env.sh
+. "${BASEDIR}/lib/env.sh"
+# shellcheck source=lib/lock.sh
+. "${BASEDIR}/lib/lock.sh"
+# shellcheck source=lib/git.sh
+. "${BASEDIR}/lib/git.sh"
+# shellcheck source=lib/state.sh
+. "${BASEDIR}/lib/state.sh"
+# shellcheck source=lib/units.sh
+. "${BASEDIR}/lib/units.sh"
+# shellcheck source=lib/firewall.sh
+. "${BASEDIR}/lib/firewall.sh"
+
+RUN_UPDATE=true
+case "${1:-}" in
+    --no-update) RUN_UPDATE=false ;;
+    "") ;;
+    *) die "Usage: install [--no-update]" ;;
+esac
+
+command -v systemctl >/dev/null 2>&1 || die "systemctl is required"
+command -v docker >/dev/null 2>&1 || die "docker is required"
+command -v firewall-cmd >/dev/null 2>&1 || die "firewall-cmd is required"
+is_root || command -v sudo >/dev/null 2>&1 || die "sudo is required"
+as_root firewall-cmd --state > /dev/null 2>&1 || die "firewalld is not running; start it so its zone rules can be added"
+
+# Fail before changing anything when the timer's minute is invalid.
+update_minute >/dev/null || exit 1
+
+hold_update_lock "${SELF}" "$@"
+
+cd "${BASEDIR}" || die "Could not change to ${BASEDIR}"
+
+info "Setting up the host for ${BASEDIR}"
+
+# --- Data folders and the external volumes bind-backed to them (kept by
+# ./uninstall unless --purge). A volume is created once, so a later run
+# leaves it alone.
+for PAIR in ${DATA_VOLUMES}; do
+    VOLUME_NAME="${PAIR%%:*}"
+    VOLUME_DIR="${PAIR#*:}"
+    as_root test -d "${VOLUME_DIR}" || as_root mkdir -p "${VOLUME_DIR}" || die "Failed to create ${VOLUME_DIR}"
+done
+
+# zot runs as the image's nonroot user and uses the existing cache folder, so
+# everything in it must belong to that user: zot lists every folder at its
+# root (including the old registry's docker/ tree) and refuses to start if one
+# can't be read. Only files not already owned are changed, so re-runs are
+# quick. Its config must also be readable by it.
+as_root find "${ZOT_CACHE_DIR}" \( ! -user "${ZOT_UID}" -o ! -group "${ZOT_UID}" \) -exec chown -h "${ZOT_UID}:${ZOT_UID}" {} + ||
+    die "Failed to give ${ZOT_CACHE_DIR} to the zot user"
+chmod 0644 "${BASEDIR}/zot-config.json" || die "Failed to make zot-config.json readable"
+
+for PAIR in ${DATA_VOLUMES}; do
+    VOLUME_NAME="${PAIR%%:*}"
+    if ! as_root docker volume inspect "${VOLUME_NAME}" > /dev/null 2>&1; then
+        info "Creating Docker volume ${VOLUME_NAME}"
+        as_root docker volume create --opt type=none --opt o=bind --opt device="${PAIR#*:}" "${VOLUME_NAME}" > /dev/null ||
+            die "Failed to create the docker volume ${VOLUME_NAME}"
+    fi
+done
+
+# --- The firewalld zone rules for the registry ports.
+change_zone_rules add
+
+# --- Units and timers, and the links two of them run.
+as_root ln -sfn "${BASEDIR}/update" "${UPDATE_LINK}" || die "Failed to link ${UPDATE_LINK}"
+as_root ln -sfn "${BASEDIR}/firewall/sync" "${FIREWALL_SYNC_LINK}" || die "Failed to link ${FIREWALL_SYNC_LINK}"
+
+MINUTE="$(update_minute)"
+UNIT_TMP="$(mktemp -d "${TMPDIR:-/tmp}/registry-units.XXXXXX")" || die "Failed to create a temporary directory"
+trap 'rm -rf "${UNIT_TMP}"' EXIT HUP INT TERM
+CHANGED=""
+for UNIT in ${REGISTRY_UNITS}; do
+    render_unit "${UNIT}" "${UNIT_TMP}/${UNIT}" "${MINUTE}"
+    CHANGED="${CHANGED}$(install_unit "${UNIT_TMP}/${UNIT}" "${UNIT}")"
+done
+rm -rf "${UNIT_TMP}"
+trap - EXIT HUP INT TERM
+
+# The boot service is enabled only: firewall/configure (run by ./update)
+# writes the table it loads and restarts it.
+# shellcheck disable=SC2086 # the unit lists are word lists
+if [ -n "${CHANGED}" ]; then
+    info "Installing the units (registry-update.timer hourly at minute ${MINUTE})"
+    as_root systemctl daemon-reload || die "Failed to reload systemd"
+    as_root systemctl enable ${REGISTRY_BOOT_SERVICES} ${REGISTRY_TIMERS} > /dev/null 2>&1 || die "Failed to enable the units"
+    # restart, not just enable --now: an already-active timer would keep its
+    # old schedule instead of picking up the new unit. Restarting a timer
+    # leaves a running service alone.
+    as_root systemctl restart ${REGISTRY_TIMERS} || die "Failed to start the timers"
+else
+    for UNIT in ${REGISTRY_BOOT_SERVICES} ${REGISTRY_TIMERS}; do
+        as_root systemctl is-enabled --quiet "${UNIT}" ||
+            as_root systemctl enable "${UNIT}" > /dev/null 2>&1 || die "Failed to enable ${UNIT}"
+    done
+    for UNIT in ${REGISTRY_TIMERS}; do
+        as_root systemctl is-active --quiet "${UNIT}" ||
+            as_root systemctl start "${UNIT}" || die "Failed to start ${UNIT}"
+    done
+fi
+
+success "Host set up"
+
+[ "${RUN_UPDATE}" = "true" ] || exit 0
+
+# A fresh install ends with a running system: ./update starts the stack and
+# applies the host firewall (observation mode unless
+# REGISTRY_FIREWALL_ENFORCE=true in .env). It runs under the lock this script holds, applies everything even when this
+# commit was applied before, and does not run ./install again unless its pull
+# brings new commits.
+INSTALLED_HEAD="$(repo_git rev-parse HEAD)" || die "Failed to read the current commit"
+exec env REGISTRY_UPDATE_FULL=1 REGISTRY_UPDATE_INSTALLED_HEAD="${INSTALLED_HEAD}" "${BASEDIR}/update"

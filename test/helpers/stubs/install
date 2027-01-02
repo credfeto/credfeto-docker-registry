@@ -1,0 +1,22 @@
+#!/bin/sh
+
+# Stands in for install: records the call and runs the real install without
+# its -o and -g options, which only root could use.
+
+printf 'install %s\n' "$*" >> "${STUB_LOG}"
+LEFT=$#
+while [ "${LEFT}" -gt 0 ]; do
+    ARG="$1"
+    shift
+    LEFT=$((LEFT - 1))
+    case "${ARG}" in
+        -o | -g)
+            shift
+            LEFT=$((LEFT - 1))
+            continue
+            ;;
+    esac
+    set -- "$@" "${ARG}"
+done
+PATH="$(printf '%s' "${PATH}" | sed "s|${STUB_BIN}:||g")"
+exec install "$@"

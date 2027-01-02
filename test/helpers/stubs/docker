@@ -1,0 +1,28 @@
+#!/bin/sh
+
+# Stands in for docker: the stack is up while ${STUB_STATE}/stack-up exists,
+# and volume <name> exists while ${STUB_STATE}/volumes/<name> does. A call
+# whose arguments start with STUB_DOCKER_FAIL (for example "compose up")
+# fails.
+
+printf 'docker %s\n' "$*" >> "${STUB_LOG}"
+STACK="${STUB_STATE}/stack-up"
+VOLUMES="${STUB_STATE}/volumes"
+mkdir -p "${VOLUMES}"
+if [ -n "${STUB_DOCKER_FAIL:-}" ]; then
+    case "$*" in
+        "${STUB_DOCKER_FAIL}"*) exit 1 ;;
+    esac
+fi
+case "$*" in
+    "compose up"*) : > "${STACK}" ;;
+    "compose down"*) rm -f "${STACK}" ;;
+    "volume inspect "*) [ -f "${VOLUMES}/$3" ] || exit 1 ;;
+    "volume rm "*) rm -f "${VOLUMES}/$3" ;;
+    "volume create "*)
+        for NAME in "$@"; do :; done
+        : > "${VOLUMES}/${NAME}"
+        echo "${NAME}"
+        ;;
+esac
+exit 0

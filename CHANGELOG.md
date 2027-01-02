@@ -15,6 +15,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 - Host ingress/egress firewall (`firewall/configure`), observe-only until REGISTRY_FIREWALL_ENFORCE
 ### Added
 - Example environment file (.env.example) and a README Configuration section documenting settings
+- install, update, uninstall and reset per the host script contract, shared code in lib/ - #35
 ### Fixed
 - Firewall: allow Docker Hub's CloudFront CDN (`production.cloudfront.docker.com`) for cold fills
 - Firewall: egress runs take a lock and use a unique temp file so concurrent runs no longer fail

@@ -1,0 +1,137 @@
+#!/bin/sh
+
+# Stands in for systemctl, for the units under
+# ${REGISTRY_UPDATE_ROOT}/etc/systemd/system. A unit is enabled while
+# ${STUB_STATE}/systemd/enabled/<unit> exists (enable also links it into the
+# .wants folder of each WantedBy= target, as systemd does) and active while
+# ${STUB_STATE}/systemd/active/<unit> exists. show reports it as activating
+# (a run still going) while ${STUB_STATE}/systemd/activating/<unit> exists.
+# Starting registry-ingress-firewall.service loads table inet reg_ingress
+# (see the nft stub) and stopping it deletes the table, as its ExecStart and
+# ExecStop do.
+
+set -eu
+
+printf 'systemctl %s\n' "$*" >> "${STUB_LOG}"
+
+UNIT_DIR="${REGISTRY_UPDATE_ROOT}/etc/systemd/system"
+ENABLED="${STUB_STATE}/systemd/enabled"
+ACTIVE="${STUB_STATE}/systemd/active"
+mkdir -p "${ENABLED}" "${ACTIVE}"
+
+require_unit() {
+    [ -f "${UNIT_DIR}/$1" ] || {
+        echo "Unit $1 not found." >&2
+        exit 5
+    }
+}
+
+enable_unit() {
+    require_unit "$1"
+    sed -n 's/^WantedBy=//p' "${UNIT_DIR}/$1" | while IFS= read -r TARGET; do
+        mkdir -p "${UNIT_DIR}/${TARGET}.wants"
+        ln -sfn "${UNIT_DIR}/$1" "${UNIT_DIR}/${TARGET}.wants/$1"
+    done
+    : > "${ENABLED}/$1"
+}
+
+disable_unit() {
+    for LINK in "${UNIT_DIR}"/*.wants/"$1"; do
+        rm -f "${LINK}"
+    done
+    rm -f "${ENABLED}/$1"
+}
+
+activate() {
+    : > "${ACTIVE}/$1"
+    if [ "$1" = "registry-ingress-firewall.service" ]; then
+        : > "${STUB_STATE}/nft-reg_ingress"
+    fi
+}
+
+deactivate() {
+    rm -f "${ACTIVE}/$1"
+    if [ "$1" = "registry-ingress-firewall.service" ]; then
+        rm -f "${STUB_STATE}/nft-reg_ingress"
+    fi
+}
+
+ACTION="$1"
+shift
+NOW=false
+QUIET=false
+UNITS=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --now) NOW=true ;;
+        --quiet) QUIET=true ;;
+        -p | --property)
+            shift
+            ;;
+        --value) ;;
+        -*) ;;
+        *) UNITS="${UNITS} $1" ;;
+    esac
+    shift
+done
+
+case "${ACTION}" in
+    daemon-reload | reset-failed | status) ;;
+    enable)
+        for UNIT in ${UNITS}; do
+            enable_unit "${UNIT}"
+            if [ "${NOW}" = "true" ]; then
+                activate "${UNIT}"
+            fi
+        done
+        ;;
+    disable)
+        for UNIT in ${UNITS}; do
+            disable_unit "${UNIT}"
+            if [ "${NOW}" = "true" ]; then
+                deactivate "${UNIT}"
+            fi
+        done
+        ;;
+    start | restart)
+        for UNIT in ${UNITS}; do
+            require_unit "${UNIT}"
+            activate "${UNIT}"
+        done
+        ;;
+    stop)
+        for UNIT in ${UNITS}; do
+            deactivate "${UNIT}"
+        done
+        ;;
+    is-enabled | is-active)
+        STATE_DIR="${ENABLED}"
+        WORD=enabled
+        if [ "${ACTION}" = "is-active" ]; then
+            STATE_DIR="${ACTIVE}"
+            WORD=active
+        fi
+        for UNIT in ${UNITS}; do
+            if [ ! -f "${STATE_DIR}/${UNIT}" ]; then
+                [ "${QUIET}" = "true" ] || echo "not-${WORD}"
+                exit 1
+            fi
+            [ "${QUIET}" = "true" ] || echo "${WORD}"
+        done
+        ;;
+    show)
+        for UNIT in ${UNITS}; do
+            if [ -f "${STUB_STATE}/systemd/activating/${UNIT}" ]; then
+                echo activating
+            elif [ -f "${ACTIVE}/${UNIT}" ]; then
+                echo active
+            else
+                echo inactive
+            fi
+        done
+        ;;
+    *)
+        echo "systemctl stub: unsupported action ${ACTION}" >&2
+        exit 2
+        ;;
+esac

@@ -1,0 +1,10 @@
+#!/bin/sh
+
+# Stands in for sudo in the host script tests: records the command and runs it
+# as the caller, with the id stub answering 0 (root) inside it.
+
+printf 'sudo %s\n' "$*" >> "${STUB_LOG}"
+if [ "${1:-}" = "-n" ]; then
+    shift
+fi
+STUB_UID=0 exec "$@"

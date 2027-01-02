@@ -1,0 +1,8 @@
+#!/bin/sh
+
+# Stands in for firewall/egress in the test checkout, so firewall/configure
+# installs it as registry-egress: records the run and "loads" table inet
+# reg_egress (see the nft stub).
+
+printf 'registry-egress %s\n' "$*" >> "${STUB_LOG}"
+: > "${STUB_STATE}/nft-reg_egress"

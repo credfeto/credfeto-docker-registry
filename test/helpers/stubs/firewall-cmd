@@ -1,0 +1,84 @@
+#!/bin/sh
+
+# Stands in for firewall-cmd. The permanent and the runtime config are folders
+# under ${STUB_STATE}/firewall, each with one line per entry in the files
+# rich-rules, ports, services, policies and ipsets; --reload copies the
+# permanent config to the runtime one. firewalld runs while
+# ${STUB_STATE}/firewall/running exists.
+
+set -eu
+
+printf 'firewall-cmd %s\n' "$*" >> "${STUB_LOG}"
+
+FIREWALL="${STUB_STATE}/firewall"
+CONFIG="${FIREWALL}/runtime"
+for ARG in "$@"; do
+    if [ "${ARG}" = "--permanent" ]; then
+        CONFIG="${FIREWALL}/permanent"
+    fi
+done
+mkdir -p "${FIREWALL}/permanent" "${FIREWALL}/runtime"
+for LIST in rich-rules ports services policies ipsets; do
+    touch "${FIREWALL}/permanent/${LIST}" "${FIREWALL}/runtime/${LIST}"
+done
+
+has() {
+    grep -qxF -- "$2" "${CONFIG}/$1"
+}
+
+add() {
+    has "$1" "$2" || printf '%s\n' "$2" >> "${CONFIG}/$1"
+}
+
+remove() {
+    has "$1" "$2" || return 0
+    grep -vxF -- "$2" "${CONFIG}/$1" > "${CONFIG}/$1.new" || true
+    mv "${CONFIG}/$1.new" "${CONFIG}/$1"
+}
+
+for ARG in "$@"; do
+    case "${ARG}" in
+        --permanent | --zone=* | --quiet) ;;
+        --state)
+            [ -f "${FIREWALL}/running" ]
+            exit
+            ;;
+        --reload)
+            cp "${FIREWALL}/permanent/"* "${FIREWALL}/runtime/"
+            ;;
+        --query-rich-rule=*)
+            has rich-rules "${ARG#*=}"
+            exit
+            ;;
+        --add-rich-rule=*) add rich-rules "${ARG#*=}" ;;
+        --remove-rich-rule=*) remove rich-rules "${ARG#*=}" ;;
+        --list-rich-rules) cat "${CONFIG}/rich-rules" ;;
+        --query-port=*)
+            has ports "${ARG#*=}"
+            exit
+            ;;
+        --add-port=*) add ports "${ARG#*=}" ;;
+        --remove-port=*) remove ports "${ARG#*=}" ;;
+        --query-service=*)
+            has services "${ARG#*=}"
+            exit
+            ;;
+        --add-service=*) add services "${ARG#*=}" ;;
+        --remove-service=*) remove services "${ARG#*=}" ;;
+        --info-policy=*)
+            has policies "${ARG#*=}"
+            exit
+            ;;
+        --new-policy=*) add policies "${ARG#*=}" ;;
+        --delete-policy=*) remove policies "${ARG#*=}" ;;
+        --get-ipsets) tr '\n' ' ' < "${CONFIG}/ipsets" ;;
+        --new-ipset=*) add ipsets "${ARG#*=}" ;;
+        --delete-ipset=*) remove ipsets "${ARG#*=}" ;;
+        --get-default-zone) echo public ;;
+        --get-target) echo default ;;
+        *)
+            echo "firewall-cmd stub: unsupported option ${ARG}" >&2
+            exit 2
+            ;;
+    esac
+done

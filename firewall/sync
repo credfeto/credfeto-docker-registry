@@ -7,42 +7,63 @@
 # the daily egress-ranges commit). It does not run the full ../update:
 # container and compose changes still wait for that.
 #
-# Runs as root via registry-firewall-sync.timer, which ./configure installs.
+# It holds the update lock (lib/lock.sh) while it runs, so it never pulls at
+# the same time as ../update, ../install or ../uninstall; a run that finds the
+# lock held skips. It pulls as the checkout's owner (lib/git.sh).
+#
+# Runs as root via registry-firewall-sync.timer, which ../install installs.
 
 set -eu
 
-die() {
-    echo "firewall-sync: $*" >&2
-    exit 1
-}
-
-[ "$(id -u)" -eq 0 ] || die "must run as root"
-
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-REPO_DIR="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel)"
+BASEDIR="$(dirname "${SCRIPT_DIR}")"
+
+# shellcheck source=../lib/log.sh
+. "${BASEDIR}/lib/log.sh"
+# shellcheck source=../lib/root.sh
+. "${BASEDIR}/lib/root.sh"
+# shellcheck source=../lib/git.sh
+. "${BASEDIR}/lib/git.sh"
+# shellcheck source=../lib/state.sh
+. "${BASEDIR}/lib/state.sh"
+# shellcheck source=../lib/lock.sh
+. "${BASEDIR}/lib/lock.sh"
+
+is_root || die "firewall-sync: must run as root"
+
 # Keep in sync with ./configure.
-APPLIED_HEAD_FILE="/var/lib/credfeto-docker-registry/firewall-applied-head"
+FIREWALL_APPLIED_HEAD_FILE="${STATE_DIR}/firewall-applied-head"
 FIREWALL_PATH="firewall"
+
+# Skip while ../update runs; hold its lock for the rest of this run so an
+# update does not pull at the same time.
+exec 8> "${UPDATE_LOCK_FILE}"
+if ! flock -n 8; then
+    echo "firewall-sync: ./update is running; skipping"
+    exit 0
+fi
 
 # Refresh the table BEFORE the pull: the pull itself needs github.com, whose
 # address rotates often, so a stale set would block the fetch that keeps this
 # host current. A failed refresh is only a warning; the pull reports the real
 # outcome.
-if [ -x /usr/local/bin/registry-egress ]; then
-    /usr/local/bin/registry-egress || echo "firewall-sync: warning: egress refresh failed" >&2
+if [ -x "${EGRESS_BIN}" ]; then
+    "${EGRESS_BIN}" || echo "firewall-sync: warning: egress refresh failed" >&2
 fi
 
-git -C "${REPO_DIR}" pull --ff-only || die "git pull failed; will retry on the next run"
+# As the checkout's owner (lib/git.sh), so the pull leaves no root-owned files
+# in .git.
+repo_git pull --ff-only || die "firewall-sync: git pull failed; will retry on the next run"
 
-HEAD="$(git -C "${REPO_DIR}" rev-parse HEAD)"
-APPLIED="$(cat "${APPLIED_HEAD_FILE}" 2> /dev/null || true)"
+HEAD="$(repo_git rev-parse HEAD)"
+APPLIED="$(read_state "${FIREWALL_APPLIED_HEAD_FILE##*/}")"
 
-if [ -n "${APPLIED}" ] && git -C "${REPO_DIR}" cat-file -e "${APPLIED}^{commit}" 2> /dev/null; then
+if [ -n "${APPLIED}" ] && repo_git cat-file -e "${APPLIED}^{commit}" 2> /dev/null; then
     [ "${APPLIED}" != "${HEAD}" ] || exit 0
-    CHANGED="$(git -C "${REPO_DIR}" diff --name-only "${APPLIED}..${HEAD}" -- "${FIREWALL_PATH}")"
+    CHANGED="$(repo_git diff --name-only "${APPLIED}..${HEAD}" -- "${FIREWALL_PATH}")"
     if [ -z "${CHANGED}" ]; then
         # Nothing firewall-related: move the record on so later diffs stay short.
-        printf '%s\n' "${HEAD}" > "${APPLIED_HEAD_FILE}"
+        printf '%s\n' "${HEAD}" > "${FIREWALL_APPLIED_HEAD_FILE}"
         exit 0
     fi
     echo "firewall-sync: firewall config changed since ${APPLIED}:"
@@ -52,4 +73,4 @@ else
     echo "firewall-sync: no applied-commit record; applying the firewall config"
 fi
 
-"${SCRIPT_DIR}/configure" || die "configure failed; will retry on the next run"
+"${SCRIPT_DIR}/configure" || die "firewall-sync: configure failed; will retry on the next run"

@@ -1,0 +1,12 @@
+#!/bin/sh
+
+# Stands in for runuser: records the call and runs the command as the caller.
+
+printf 'runuser %s\n' "$*" >> "${STUB_LOG}"
+if [ "${1:-}" = "-u" ]; then
+    shift 2
+fi
+if [ "${1:-}" = "--" ]; then
+    shift
+fi
+exec "$@"

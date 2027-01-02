@@ -1,0 +1,111 @@
+#!/bin/sh
+
+# Tears down everything ./install and ./update set up on the host: stops and
+# removes the stack, disables and removes the systemd units and timers from
+# systemd/ (stopping registry-ingress-firewall.service removes the ingress
+# table), deletes the egress table, removes the firewalld zone rules
+# (lib/firewall.sh), the /usr/local/sbin/registry-update and
+# registry-firewall-sync links, registry-egress, /etc/credfeto-docker-registry,
+# /usr/local/share/credfeto-docker-registry and the state in
+# /var/lib/credfeto-docker-registry. The data (the Docker volumes and
+# /data/registry and /data/cache behind them) and .env are kept, unless run
+# with --purge. Run it as a user with sudo, or as root. It holds the update
+# lock (lib/lock.sh) throughout.
+
+set -eu
+
+SELF="$(readlink -f "$0")"
+BASEDIR="$(dirname "${SELF}")"
+ENV_FILE="${BASEDIR}/.env"
+
+# shellcheck source=lib/log.sh
+. "${BASEDIR}/lib/log.sh"
+# shellcheck source=lib/root.sh
+. "${BASEDIR}/lib/root.sh"
+# shellcheck source=lib/lock.sh
+. "${BASEDIR}/lib/lock.sh"
+# shellcheck source=lib/state.sh
+. "${BASEDIR}/lib/state.sh"
+# shellcheck source=lib/units.sh
+. "${BASEDIR}/lib/units.sh"
+# shellcheck source=lib/firewall.sh
+. "${BASEDIR}/lib/firewall.sh"
+
+PURGE=false
+case "${1:-}" in
+    --purge) PURGE=true ;;
+    "") ;;
+    *) die "Usage: uninstall [--purge]" ;;
+esac
+
+command -v systemctl >/dev/null 2>&1 || die "systemctl is required"
+command -v docker >/dev/null 2>&1 || die "docker is required"
+is_root || command -v sudo >/dev/null 2>&1 || die "sudo is required"
+
+# The zone rules can only be removed while firewalld runs; fail before
+# changing anything rather than leave them behind.
+HAVE_FIREWALLD=false
+if command -v firewall-cmd >/dev/null 2>&1; then
+    as_root firewall-cmd --state > /dev/null 2>&1 || die "firewalld is not running; start it so its rules can be removed"
+    HAVE_FIREWALLD=true
+fi
+
+hold_update_lock "${SELF}" "$@"
+
+cd "${BASEDIR}" || die "Could not change to ${BASEDIR}"
+
+info "Removing the docker cache set up from ${BASEDIR}"
+
+# --- Timers first, so nothing starts a run while the rest comes out. This
+# run holds the update lock, so no update or firewall sync is running.
+for UNIT in ${REGISTRY_TIMERS} ${REGISTRY_UNITS}; do
+    if [ -f "${SYSTEMD_DIR}/${UNIT}" ]; then
+        as_root systemctl disable --now "${UNIT}" > /dev/null 2>&1 || die "Failed to stop ${UNIT}"
+    fi
+done
+
+# --- The stack.
+info "Stopping and removing the containers"
+as_root docker compose down --remove-orphans || die "Could not remove the containers"
+
+# --- The firewalld zone rules.
+if [ "${HAVE_FIREWALLD}" = "true" ]; then
+    change_zone_rules remove
+fi
+
+# --- The nftables tables (the ingress one only if stopping its service did not
+# remove it).
+if command -v nft >/dev/null 2>&1; then
+    for TABLE in reg_egress reg_ingress; do
+        if as_root nft list table inet "${TABLE}" > /dev/null 2>&1; then
+            as_root nft delete table inet "${TABLE}" || die "Failed to delete table inet ${TABLE}"
+        fi
+    done
+fi
+
+# --- Units, links, programs and state.
+for UNIT in ${REGISTRY_UNITS}; do
+    as_root rm -f "${SYSTEMD_DIR}/${UNIT}" || die "Failed to remove ${SYSTEMD_DIR}/${UNIT}"
+done
+as_root systemctl daemon-reload || die "Failed to reload systemd"
+# Forget any failed run of the removed units.
+# shellcheck disable=SC2086 # REGISTRY_UNITS is a word list
+as_root systemctl reset-failed ${REGISTRY_UNITS} > /dev/null 2>&1 || true
+
+as_root rm -f "${UPDATE_LINK}" "${FIREWALL_SYNC_LINK}" "${EGRESS_BIN}" "${LEGACY_EGRESS_REFRESH_BIN}" ||
+    die "Failed to remove the installed programs"
+as_root rm -rf "${CONFIG_DIR}" "${SHARE_DIR}" "${STATE_DIR}" || die "Failed to remove the state files"
+
+if [ "${PURGE}" = "true" ]; then
+    info "Purging the data and .env"
+    for PAIR in ${DATA_VOLUMES}; do
+        VOLUME_NAME="${PAIR%%:*}"
+        if as_root docker volume inspect "${VOLUME_NAME}" > /dev/null 2>&1; then
+            as_root docker volume rm "${VOLUME_NAME}" > /dev/null || die "Failed to remove volume ${VOLUME_NAME}"
+        fi
+        as_root rm -rf "${PAIR#*:}" || die "Failed to remove ${PAIR#*:}"
+    done
+    rm -f "${ENV_FILE}" || die "Failed to remove .env"
+fi
+
+success "Uninstalled"

@@ -1,0 +1,18 @@
+#!/bin/sh
+
+# Stands in for nft: table inet <name> is loaded while
+# ${STUB_STATE}/nft-<name> exists (the registry-egress stub creates
+# nft-reg_egress). Checking a file (-c -f) always passes.
+
+printf 'nft %s\n' "$*" >> "${STUB_LOG}"
+case "$*" in
+    "list table inet "*)
+        [ -f "${STUB_STATE}/nft-$4" ]
+        exit
+        ;;
+    "delete table inet "*)
+        [ -f "${STUB_STATE}/nft-$4" ] || exit 1
+        rm -f "${STUB_STATE}/nft-$4"
+        ;;
+esac
+exit 0

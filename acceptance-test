@@ -1,0 +1,37 @@
+#!/bin/sh
+# Runs the acceptance tests in this repository: every bats test in test/ (the
+# host script tests). The exit status is non-zero if any failed.
+
+REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+die() {
+    printf '\033[31mx\033[0m %s\n' "$*" >&2
+    exit 1
+}
+
+command -v bats > /dev/null 2>&1 || die "bats is not installed (apt-get install bats)"
+
+# GNU parallel is bats' prerequisite for --jobs; without it (or without a
+# usable CPU count) run serially. The job count is min(nproc, 8), and a count
+# of 1 runs serially to skip GNU parallel's overhead.
+BATS_JOBS=""
+if command -v parallel > /dev/null 2>&1; then
+    CPU_COUNT=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 0)
+    case "$CPU_COUNT" in ('' | *[!0-9]*) CPU_COUNT=0 ;; esac
+    [ "$CPU_COUNT" -gt 8 ] && CPU_COUNT=8
+    [ "$CPU_COUNT" -gt 1 ] && BATS_JOBS="$CPU_COUNT"
+fi
+
+set -- --print-output-on-failure "${REPO_DIR}/test"
+[ -n "$BATS_JOBS" ] && set -- --jobs "$BATS_JOBS" "$@"
+
+BATS_STATUS=0
+printf '== bats %s\n' "$*"
+bats "$@" || BATS_STATUS=$?
+
+if [ "$BATS_STATUS" -eq 0 ]; then
+    printf 'bats: passed\n'
+    exit 0
+fi
+printf 'bats: FAILED (exit %s)\n' "$BATS_STATUS" >&2
+exit 1
